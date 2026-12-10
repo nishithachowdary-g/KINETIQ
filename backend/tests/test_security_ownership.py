@@ -237,15 +237,19 @@ def test_production_secret_validation_and_rate_limiter(security_client: TestClie
     valid_prod = Settings(app_env="production", jwt_secret_key="x" * 40)
     valid_prod.validate_production_secrets()
 
-    # Render postgres:// and postgresql:// URLs normalize to postgresql+psycopg://
-    assert (
-        Settings(database_url="postgres://u:p@db.render.com:5432/kinetiq").database_url
-        == "postgresql+psycopg://u:p@db.render.com:5432/kinetiq"
+    # Neon & standard PostgreSQL URLs normalize to postgresql+psycopg:// and preserve sslmode
+    from sqlalchemy.engine import make_url
+
+    neon_cfg = Settings(
+        database_url="postgresql://neondb_owner:secret@ep-sample-123.us-east-2.aws.neon.tech/neondb?sslmode=require"
     )
     assert (
-        Settings(database_url="postgresql://u:p@db.render.com:5432/kinetiq").database_url
-        == "postgresql+psycopg://u:p@db.render.com:5432/kinetiq"
+        neon_cfg.database_url
+        == "postgresql+psycopg://neondb_owner:secret@ep-sample-123.us-east-2.aws.neon.tech/neondb?sslmode=require"
     )
+    parsed_neon = make_url(neon_cfg.database_url)
+    assert parsed_neon.drivername == "postgresql+psycopg"
+    assert parsed_neon.query.get("sslmode") == "require"
 
     # Rate limiter blocks after limit
     limiter = SlidingWindowRateLimiter()

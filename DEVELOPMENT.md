@@ -59,3 +59,11 @@ npm run test:e2e
 ## 4. Safety Note for Local Target Testing
 
 By default, `ALLOW_PRIVATE_TARGETS=false` blocks `localhost`, `127.0.0.1`, and private network ranges to prevent SSRF. To test a local API in a controlled environment, set `ALLOW_PRIVATE_TARGETS=true` in your local `.env` file (never commit `.env`).
+
+## 5. Production Deployment with Neon PostgreSQL
+
+1. Create a free-tier PostgreSQL project on **Neon** and copy the connection string (for example: `postgresql://USER:PASSWORD@HOST.neon.tech/neondb?sslmode=require`).
+2. In **Render**, deploy from `render.yaml` and set:
+   - `DATABASE_URL` to your Neon connection string (`Config` automatically normalizes `postgresql://` and `postgres://` to `postgresql+psycopg://` for `psycopg` v3, preserving `?sslmode=require`).
+   - `CORS_ORIGINS` to your deployed frontend HTTPS origin (for example `https://your-app.vercel.app`).
+3. Render runs `alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port $PORT` on startup. Never commit real Neon credentials to Git.
