@@ -136,15 +136,32 @@ export interface ComparisonRun {
   error_rate: number;
   health_score?: number | null;
   delta_vs_baseline: {
-    avg_rps_pct: number;
-    p95_latency_pct: number;
+    avg_rps_pct: number | null;
+    avg_rps_diff: number;
+    p50_latency_pct: number | null;
+    p50_latency_diff: number;
+    p95_latency_pct: number | null;
+    p95_latency_diff: number;
+    p99_latency_pct: number | null;
+    p99_latency_diff: number;
+    error_rate_pp_diff: number;
+    error_rate_rel_pct: number | null;
     error_rate_diff: number;
   };
+}
+
+export interface ComparisonSummary {
+  improvements: string[];
+  regressions: string[];
+  reliability_changes: string[];
+  tail_latency_changes: string[];
+  methodology_note: string;
 }
 
 export interface ComparisonResponse {
   baseline_id: number;
   runs: ComparisonRun[];
+  summary?: ComparisonSummary;
 }
 
 export interface HealthResponse {

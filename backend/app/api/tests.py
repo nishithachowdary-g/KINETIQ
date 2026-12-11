@@ -108,6 +108,76 @@ def list_tests(
     return [TestRunSummaryResponse.model_validate(r) for r in runs]
 
 
+def _safe_num(value: Optional[float]) -> float:
+    return float(value) if value is not None else 0.0
+
+
+def _pct_delta(current: float, base: float) -> Optional[float]:
+    if base <= 0.0:
+        return None
+    return round(((current - base) / base) * 100.0, 2)
+
+
+def _build_comparison_summary(baseline: Dict[str, Any], runs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    improvements: List[str] = []
+    regressions: List[str] = []
+    reliability_changes: List[str] = []
+    tail_changes: List[str] = []
+
+    for r in runs:
+        if r["id"] == baseline["id"]:
+            continue
+        d = r["delta_vs_baseline"]
+        label = f"Run #{r['id']} ({r['name']})"
+
+        # Throughput
+        if d["avg_rps_pct"] is not None:
+            if d["avg_rps_pct"] >= 2.0:
+                improvements.append(f"{label}: Avg RPS higher by +{d['avg_rps_pct']}% (+{d['avg_rps_diff']} RPS).")
+            elif d["avg_rps_pct"] <= -2.0:
+                regressions.append(f"{label}: Avg RPS lower by {d['avg_rps_pct']}% ({d['avg_rps_diff']} RPS).")
+
+        # P50 / P95 / P99 Latency
+        if d["p95_latency_pct"] is not None:
+            if d["p95_latency_pct"] <= -5.0:
+                improvements.append(f"{label}: P95 latency improved by {d['p95_latency_pct']}% ({d['p95_latency_diff']}ms).")
+                tail_changes.append(f"{label} reduced P95 tail latency by {abs(d['p95_latency_diff']):.1f}ms.")
+            elif d["p95_latency_pct"] >= 5.0:
+                regressions.append(f"{label}: P95 latency increased by +{d['p95_latency_pct']}% (+{d['p95_latency_diff']}ms).")
+                tail_changes.append(f"{label} elevated P95 tail latency by +{d['p95_latency_diff']:.1f}ms.")
+
+        if d["p99_latency_pct"] is not None and abs(d["p99_latency_pct"]) >= 5.0:
+            direction = "decreased" if d["p99_latency_pct"] < 0 else "increased"
+            tail_changes.append(
+                f"{label}: P99 latency {direction} by {d['p99_latency_pct']:+.2f}% ({d['p99_latency_diff']:+.2f}ms)."
+            )
+
+        # Error Rate (percentage points)
+        pp = d["error_rate_pp_diff"]
+        if pp <= -0.5:
+            improvements.append(f"{label}: Error rate lower by {pp:+.2f} pp.")
+            reliability_changes.append(f"{label} improved reliability ({pp:+.2f} pp error rate vs baseline).")
+        elif pp >= 0.5:
+            regressions.append(f"{label}: Error rate higher by +{pp:.2f} pp.")
+            reliability_changes.append(f"{label} degraded reliability (+{pp:.2f} pp error rate vs baseline).")
+
+    if not reliability_changes:
+        reliability_changes.append("Error rates remained within ±0.50 pp across compared runs.")
+    if not tail_changes:
+        tail_changes.append("P95 and P99 tail latencies remained within ±5% of baseline.")
+
+    return {
+        "improvements": improvements,
+        "regressions": regressions,
+        "reliability_changes": reliability_changes,
+        "tail_latency_changes": tail_changes,
+        "methodology_note": (
+            "Observed deltas compare stored historical metrics against the selected baseline run "
+            "and do not establish causation across different times, targets, or traffic profiles."
+        ),
+    }
+
+
 @router.get("/compare")
 def compare_tests(
     ids: str = Query(..., description="Comma-separated test IDs, e.g. 1,2"),
@@ -119,48 +189,73 @@ def compare_tests(
     except ValueError:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid test ID list.")
 
-    if len(id_list) < 2 or len(id_list) > 5:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Provide between 2 and 5 test IDs to compare.")
+    # Deduplicate while preserving user-selected order (first ID = baseline)
+    seen: set[int] = set()
+    unique_ids = [i for i in id_list if not (i in seen or seen.add(i))]
+
+    if len(unique_ids) < 2 or len(unique_ids) > 5:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Provide between 2 and 5 unique test IDs to compare.")
 
     runs = (
         db.query(TestRun)
-        .filter(TestRun.user_id == current_user.id, TestRun.id.in_(id_list))
+        .filter(TestRun.user_id == current_user.id, TestRun.id.in_(unique_ids))
         .all()
     )
     if len(runs) < 2:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="At least two matching test runs are required.")
 
     runs_by_id = {r.id: r for r in runs}
-    ordered = [runs_by_id[i] for i in id_list if i in runs_by_id]
+    ordered = [runs_by_id[i] for i in unique_ids if i in runs_by_id]
 
     baseline = ordered[0]
+    base_rps = _safe_num(baseline.avg_rps)
+    base_p50 = _safe_num(baseline.p50_latency_ms)
+    base_p95 = _safe_num(baseline.p95_latency_ms)
+    base_p99 = _safe_num(baseline.p99_latency_ms)
+    base_err = _safe_num(baseline.error_rate)
+
     comparisons = []
     for r in ordered:
+        cur_rps = _safe_num(r.avg_rps)
+        cur_p50 = _safe_num(r.p50_latency_ms)
+        cur_p95 = _safe_num(r.p95_latency_ms)
+        cur_p99 = _safe_num(r.p99_latency_ms)
+        cur_err = _safe_num(r.error_rate)
+        err_pp = round(cur_err - base_err, 2)
+
         comparisons.append(
             {
                 "id": r.id,
                 "name": r.name,
                 "test_type": r.test_type,
                 "virtual_users": r.virtual_users,
-                "avg_rps": r.avg_rps,
-                "p50_latency_ms": r.p50_latency_ms,
-                "p95_latency_ms": r.p95_latency_ms,
-                "p99_latency_ms": r.p99_latency_ms,
-                "error_rate": r.error_rate,
+                "avg_rps": cur_rps,
+                "p50_latency_ms": cur_p50,
+                "p95_latency_ms": cur_p95,
+                "p99_latency_ms": cur_p99,
+                "error_rate": cur_err,
                 "health_score": (r.diagnostic_report or {}).get("health_score"),
                 "delta_vs_baseline": {
-                    "avg_rps_pct": round(((r.avg_rps - baseline.avg_rps) / baseline.avg_rps * 100.0), 2)
-                    if baseline.avg_rps > 0
-                    else 0.0,
-                    "p95_latency_pct": round(((r.p95_latency_ms - baseline.p95_latency_ms) / baseline.p95_latency_ms * 100.0), 2)
-                    if baseline.p95_latency_ms > 0
-                    else 0.0,
-                    "error_rate_diff": round(r.error_rate - baseline.error_rate, 2),
+                    "avg_rps_pct": _pct_delta(cur_rps, base_rps),
+                    "avg_rps_diff": round(cur_rps - base_rps, 2),
+                    "p50_latency_pct": _pct_delta(cur_p50, base_p50),
+                    "p50_latency_diff": round(cur_p50 - base_p50, 2),
+                    "p95_latency_pct": _pct_delta(cur_p95, base_p95),
+                    "p95_latency_diff": round(cur_p95 - base_p95, 2),
+                    "p99_latency_pct": _pct_delta(cur_p99, base_p99),
+                    "p99_latency_diff": round(cur_p99 - base_p99, 2),
+                    "error_rate_pp_diff": err_pp,
+                    "error_rate_rel_pct": _pct_delta(cur_err, base_err),
+                    "error_rate_diff": err_pp,
                 },
             }
         )
 
-    return {"baseline_id": baseline.id, "runs": comparisons}
+    return {
+        "baseline_id": baseline.id,
+        "runs": comparisons,
+        "summary": _build_comparison_summary(comparisons[0], comparisons),
+    }
 
 
 @router.get("/{test_id}", response_model=TestRunDetailResponse)
