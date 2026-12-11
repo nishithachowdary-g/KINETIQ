@@ -30,10 +30,11 @@ def detect_anomalies(snapshots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         std = float(series.std(ddof=0))
         scale = max(1.4826 * mad, std, 1e-6)
 
-        for idx, row in df.iterrows():
+        for _, row in df.iterrows():
             val = float(row[col])
-            if col == "error_rate" and val <= 1.0:
-                continue
+            if col == "error_rate":
+                if val <= 1.0 or abs(val - median) < 5.0:
+                    continue
             if col in ("p95_ms", "avg_latency_ms") and val < max(median * 1.4, 50.0):
                 continue
 
@@ -45,8 +46,10 @@ def detect_anomalies(snapshots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     continue
                 seen_keys.add(key)
 
-                severity = "critical" if z_score >= 4.0 or (col == "error_rate" and val >= 20.0) else (
-                    "high" if z_score >= 3.0 else "medium"
+                severity = (
+                    "critical"
+                    if z_score >= 4.0 or (col == "error_rate" and val >= 20.0)
+                    else ("high" if z_score >= 3.0 else "medium")
                 )
                 anomalies.append(
                     {
@@ -68,7 +71,6 @@ def detect_anomalies(snapshots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         feature_cols = ["avg_latency_ms", "p95_ms", "rps", "error_rate"]
         features = df[feature_cols].fillna(0.0).to_numpy(dtype=float)
 
-        # Only run if there is variance in features
         if np.any(np.std(features, axis=0) > 1e-6):
             iso = IsolationForest(
                 n_estimators=64,
@@ -79,34 +81,238 @@ def detect_anomalies(snapshots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
             scores = -iso.decision_function(features)
 
             baseline_p95 = float(df["p95_ms"].median())
+            baseline_err = float(df["error_rate"].median())
+            baseline_rps = float(df["rps"].median())
+
             for idx, pred in enumerate(preds):
-                if pred == -1:
-                    elapsed = int(df.iloc[idx]["elapsed_sec"])
-                    # Skip if already captured at this timestamp
-                    if any(a["elapsed_sec"] == elapsed for a in anomalies):
-                        continue
-                    obs_p95 = float(df.iloc[idx]["p95_ms"])
-                    obs_err = float(df.iloc[idx]["error_rate"])
-                    obs_rps = float(df.iloc[idx]["rps"])
-                    anom_score = float(scores[idx])
-                    severity = "high" if obs_err > 5.0 or obs_p95 > baseline_p95 * 1.8 else "medium"
-                    anomalies.append(
-                        {
-                            "elapsed_sec": elapsed,
-                            "metric_name": "multivariate_state",
-                            "severity": severity,
-                            "score": round(anom_score, 3),
-                            "observed_value": round(obs_p95, 2),
-                            "baseline_value": round(baseline_p95, 2),
-                            "description": (
-                                f"Multivariate anomaly (IsolationForest) at t+{elapsed}s: "
-                                f"P95={obs_p95:.1f}ms, RPS={obs_rps:.1f}, Error={obs_err:.1f}%."
-                            ),
-                        }
-                    )
+                if pred != -1:
+                    continue
+                elapsed = int(df.iloc[idx]["elapsed_sec"])
+                if any(a["elapsed_sec"] == elapsed for a in anomalies):
+                    continue
+
+                obs_p95 = float(df.iloc[idx]["p95_ms"])
+                obs_err = float(df.iloc[idx]["error_rate"])
+                obs_rps = float(df.iloc[idx]["rps"])
+                anom_score = float(scores[idx])
+
+                # Guard against forced contamination false positives on steady-state runs
+                material_p95_shift = abs(obs_p95 - baseline_p95) > max(baseline_p95 * 0.35, 30.0)
+                material_err_shift = abs(obs_err - baseline_err) > 5.0
+                material_rps_shift = abs(obs_rps - baseline_rps) > max(baseline_rps * 0.35, 5.0)
+
+                if anom_score < 0.05 or not (material_p95_shift or material_err_shift or material_rps_shift):
+                    continue
+
+                severity = "high" if obs_err > baseline_err + 10.0 or obs_p95 > baseline_p95 * 1.8 else "medium"
+                anomalies.append(
+                    {
+                        "elapsed_sec": elapsed,
+                        "metric_name": "multivariate_state",
+                        "severity": severity,
+                        "score": round(anom_score, 3),
+                        "observed_value": round(obs_p95, 2),
+                        "baseline_value": round(baseline_p95, 2),
+                        "description": (
+                            f"Multivariate outlier (IsolationForest score={anom_score:.3f}) at t+{elapsed}s: "
+                            f"P95={obs_p95:.1f}ms (baseline {baseline_p95:.1f}ms), "
+                            f"RPS={obs_rps:.1f} (baseline {baseline_rps:.1f}), "
+                            f"Error={obs_err:.1f}% (baseline {baseline_err:.1f}%)."
+                        ),
+                    }
+                )
 
     anomalies.sort(key=lambda item: item["elapsed_sec"])
     return anomalies
+
+
+def _build_http_status_findings(
+    status_dist: Dict[str, int], total_requests: int, error_rate: float
+) -> List[Dict[str, Any]]:
+    """Build evidence-based diagnostic findings grouped by HTTP status class."""
+    findings: List[Dict[str, Any]] = []
+    counts = {str(k): int(v) for k, v in status_dist.items() if int(v) > 0}
+
+    status_400 = counts.get("400", 0)
+    status_401 = counts.get("401", 0)
+    status_403 = counts.get("403", 0)
+    status_404 = counts.get("404", 0)
+    status_406 = counts.get("406", 0)
+    status_429 = counts.get("429", 0)
+    other_4xx = {
+        k: v
+        for k, v in counts.items()
+        if k.startswith("4") and k not in ("400", "401", "403", "404", "406", "429")
+    }
+    server_errors = sum(v for k, v in counts.items() if k.startswith("5"))
+    network_errors = sum(v for k, v in counts.items() if k in ("TIMEOUT", "CONN_ERR", "ERROR", "BLOCKED"))
+
+    if status_406 > 0:
+        findings.append(
+            {
+                "title": "Content Negotiation or Request Rejection (HTTP 406 Not Acceptable)",
+                "classification": "confirmed_symptom",
+                "severity": "critical" if error_rate >= 50.0 else "high",
+                "observed_behaviour": (
+                    f"Target returned HTTP 406 Not Acceptable on {status_406} of {total_requests} requests."
+                ),
+                "evidence": (
+                    f"HTTP 406 accounted for {status_406} responses ({error_rate:.2f}% total error rate); "
+                    f"status distribution: {counts}."
+                ),
+                "possible_explanation": (
+                    "Hypothesis: The origin server, reverse proxy, or edge WAF/bot filter rejected the "
+                    "client's Accept/Content-Type negotiation or automated request headers. "
+                    "HTTP 406 indicates representation/content-negotiation rejection rather than missing authentication; "
+                    "client-side telemetry alone cannot confirm whether this is server content-negotiation or a WAF rule."
+                ),
+                "recommendation": (
+                    "Inspect the target's response body and headers for an explicit Accept/media-type requirement, "
+                    "verify configured Accept/Content-Type headers, and check edge CDN/WAF logs."
+                ),
+            }
+        )
+
+    if status_401 > 0:
+        findings.append(
+            {
+                "title": "Authentication Rejected (HTTP 401 Unauthorized)",
+                "classification": "confirmed_symptom",
+                "severity": "critical" if error_rate >= 50.0 else "high",
+                "observed_behaviour": (
+                    f"Target rejected {status_401} of {total_requests} requests with HTTP 401 Unauthorized."
+                ),
+                "evidence": f"HTTP 401 count: {status_401} ({error_rate:.2f}% total error rate).",
+                "possible_explanation": (
+                    "Hypothesis: Required Authorization, API key, or session credentials were missing, expired, "
+                    "or rejected by the target authentication middleware."
+                ),
+                "recommendation": (
+                    "Verify Authorization / X-API-Key headers in the test configuration and confirm token validity "
+                    "against the target's auth logs."
+                ),
+            }
+        )
+
+    if status_403 > 0:
+        findings.append(
+            {
+                "title": "Access Denied (HTTP 403 Forbidden)",
+                "classification": "confirmed_symptom",
+                "severity": "critical" if error_rate >= 50.0 else "high",
+                "observed_behaviour": (
+                    f"Target denied {status_403} of {total_requests} requests with HTTP 403 Forbidden."
+                ),
+                "evidence": f"HTTP 403 count: {status_403} ({error_rate:.2f}% total error rate).",
+                "possible_explanation": (
+                    "Hypothesis: The request reached an authorization policy, IP allowlist, or WAF/bot-protection "
+                    "rule that explicitly forbade access. Client-side telemetry cannot distinguish RBAC denial from WAF blocking."
+                ),
+                "recommendation": (
+                    "Check target RBAC permissions, IP allowlists, and edge WAF/firewall logs for blocked requests."
+                ),
+            }
+        )
+
+    if status_404 > 0:
+        findings.append(
+            {
+                "title": "Endpoint Not Found (HTTP 404)",
+                "classification": "confirmed_symptom",
+                "severity": "high",
+                "observed_behaviour": f"Target returned HTTP 404 Not Found on {status_404} of {total_requests} requests.",
+                "evidence": f"HTTP 404 count: {status_404} ({error_rate:.2f}% total error rate).",
+                "possible_explanation": (
+                    "Hypothesis: The configured URL path or HTTP method does not match a registered route on the target."
+                ),
+                "recommendation": "Verify the target URL path, trailing slash, and HTTP method (GET/POST/PUT/DELETE).",
+            }
+        )
+
+    if status_400 > 0:
+        findings.append(
+            {
+                "title": "Malformed Request Rejected (HTTP 400 Bad Request)",
+                "classification": "confirmed_symptom",
+                "severity": "high",
+                "observed_behaviour": f"Target rejected {status_400} of {total_requests} requests with HTTP 400.",
+                "evidence": f"HTTP 400 count: {status_400} ({error_rate:.2f}% total error rate).",
+                "possible_explanation": (
+                    "Hypothesis: Request JSON body, query parameters, or required headers failed target schema validation."
+                ),
+                "recommendation": "Validate the JSON payload structure and required headers against the target API schema.",
+            }
+        )
+
+    if other_4xx:
+        findings.append(
+            {
+                "title": "Other 4xx Client Responses Detected",
+                "classification": "confirmed_symptom",
+                "severity": "medium",
+                "observed_behaviour": f"Target returned non-2xx 4xx responses: {other_4xx}.",
+                "evidence": f"4xx status counts: {other_4xx} across {total_requests} requests ({error_rate:.2f}% total error rate).",
+                "possible_explanation": (
+                    "Hypothesis: Request method, headers, or payload did not satisfy target endpoint preconditions. "
+                    "Client-side status counts alone are insufficient to determine the exact validation rule."
+                ),
+                "recommendation": "Inspect a sample target response body and server access logs for the observed 4xx status.",
+            }
+        )
+
+    if status_429 > 0:
+        findings.append(
+            {
+                "title": "Upstream Rate Limiting Triggered (HTTP 429)",
+                "classification": "confirmed_symptom",
+                "severity": "high",
+                "observed_behaviour": f"Target rejected {status_429} requests with HTTP 429 Too Many Requests.",
+                "evidence": f"{status_429} requests returned HTTP 429 ({error_rate:.2f}% total error rate).",
+                "possible_explanation": (
+                    "Hypothesis: An API gateway, reverse proxy, or WAF rate limiter throttled the configured virtual-user concurrency."
+                ),
+                "recommendation": (
+                    "Inspect Retry-After headers, verify gateway token-bucket quotas, or reduce virtual users."
+                ),
+            }
+        )
+
+    if server_errors > 0:
+        findings.append(
+            {
+                "title": "Server-Side 5xx Failures Under Load",
+                "classification": "confirmed_symptom",
+                "severity": "critical" if error_rate >= 5.0 else "high",
+                "observed_behaviour": "Target API returned HTTP 5xx server error responses during traffic execution.",
+                "evidence": f"{server_errors} requests failed with 5xx responses across {total_requests} total requests.",
+                "possible_explanation": (
+                    "Hypothesis: Unhandled application exceptions, upstream dependency timeouts, or saturated worker/DB pools. "
+                    "Client-side HTTP telemetry alone cannot confirm internal worker or database state."
+                ),
+                "recommendation": (
+                    "Inspect target application error logs, upstream dependency health, and worker/DB pool metrics."
+                ),
+            }
+        )
+
+    if network_errors > 0:
+        findings.append(
+            {
+                "title": "Connection Timeouts or Network Failures",
+                "classification": "confirmed_symptom",
+                "severity": "critical",
+                "observed_behaviour": "Outbound HTTP requests timed out, failed to connect, or were blocked by SSRF guardrails.",
+                "evidence": f"{network_errors} requests failed with network/guardrail codes in {counts}.",
+                "possible_explanation": (
+                    "Hypothesis: Target unreachable, request timeout exceeded, socket/backlog saturation, or blocked redirect target."
+                ),
+                "recommendation": (
+                    "Verify target reachability, timeout thresholds, and reverse-proxy connection/keep-alive limits."
+                ),
+            }
+        )
+
+    return findings
 
 
 def generate_diagnostic_report(
@@ -114,7 +320,7 @@ def generate_diagnostic_report(
     snapshots: List[Dict[str, Any]],
     anomalies: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Generate deterministic, actionable performance diagnostics from test telemetry."""
+    """Generate deterministic, evidence-based performance diagnostics from test telemetry."""
     p50 = float(test_summary.get("p50_latency_ms") or 0.0)
     p95 = float(test_summary.get("p95_latency_ms") or 0.0)
     p99 = float(test_summary.get("p99_latency_ms") or 0.0)
@@ -132,69 +338,14 @@ def generate_diagnostic_report(
     degradation_penalty = 0.0
     anomaly_penalty = 0.0
 
-    # 1. Error Rate Assessment
+    # 1. Error Rate Assessment (scales up to 90 pts at 100% failure so total rejection cannot pass)
     if error_rate > 0:
-        error_penalty = round(min(45.0, error_rate * 2.2), 1)
+        if error_rate <= 25.0:
+            error_penalty = round(min(45.0, error_rate * 2.2), 1)
+        else:
+            error_penalty = round(45.0 + ((min(100.0, error_rate) - 25.0) / 75.0) * 45.0, 1)
         score -= error_penalty
-        rate_limited = sum(cnt for code, cnt in status_dist.items() if str(code) == "429")
-        server_errors = sum(cnt for code, cnt in status_dist.items() if str(code).startswith("5"))
-        network_errors = sum(cnt for code, cnt in status_dist.items() if str(code) in ("TIMEOUT", "CONN_ERR", "ERROR"))
-
-        if rate_limited > 0:
-            findings.append(
-                {
-                    "title": "Upstream Rate Limiting Triggered (HTTP 429)",
-                    "classification": "confirmed_symptom",
-                    "severity": "high",
-                    "observed_behaviour": "Target API rejected requests with HTTP 429 Too Many Requests.",
-                    "evidence": f"{rate_limited} requests returned HTTP 429 ({error_rate:.2f}% total error rate).",
-                    "possible_explanation": "API gateway or WAF token-bucket / sliding-window quota was exceeded by concurrent virtual users.",
-                    "recommendation": (
-                        "Verify API gateway token-bucket limits or reduce virtual user concurrency "
-                        "to stay within expected tenant burst quotas."
-                    ),
-                }
-            )
-        if server_errors > 0:
-            findings.append(
-                {
-                    "title": "Server-Side 5xx Failures Under Load",
-                    "classification": "confirmed_symptom",
-                    "severity": "critical" if error_rate >= 5.0 else "high",
-                    "observed_behaviour": "Target API returned HTTP 5xx server error responses during traffic execution.",
-                    "evidence": f"{server_errors} requests failed with 5xx responses across {total_requests} total requests.",
-                    "possible_explanation": "Application worker threads, upstream dependencies, or database connection pools saturated under concurrency.",
-                    "recommendation": (
-                        "Inspect application worker pool saturation, upstream timeouts, and database connection pool limits."
-                    ),
-                }
-            )
-        if network_errors > 0:
-            findings.append(
-                {
-                    "title": "Connection Timeouts or Socket Saturation",
-                    "classification": "confirmed_symptom",
-                    "severity": "critical",
-                    "observed_behaviour": "Outbound HTTP requests timed out or encountered TCP connection resets.",
-                    "evidence": f"{network_errors} requests failed due to network timeouts or connection resets.",
-                    "possible_explanation": "Server accept-backlog overflow, exhausted keep-alive slots, or stalled upstream I/O.",
-                    "recommendation": (
-                        "Check keep-alive connection limits, OS ephemeral port exhaustion, and reverse proxy backlog settings."
-                    ),
-                }
-            )
-        if rate_limited == 0 and server_errors == 0 and network_errors == 0:
-            findings.append(
-                {
-                    "title": "Non-2xx Client Responses Detected",
-                    "classification": "confirmed_symptom",
-                    "severity": "medium",
-                    "observed_behaviour": "Requests completed with 4xx client error status codes.",
-                    "evidence": f"Error rate reached {error_rate:.2f}% with status codes {status_dist}.",
-                    "possible_explanation": "Missing/invalid auth headers, malformed request body, or incorrect endpoint path.",
-                    "recommendation": "Verify endpoint authentication headers, payload schema, and route parameters.",
-                }
-            )
+        findings.extend(_build_http_status_findings(status_dist, total_requests, error_rate))
 
     # 2. Tail Latency Amplification
     tail_ratio = (p99 / p50) if p50 > 1.0 else 1.0
@@ -208,8 +359,11 @@ def generate_diagnostic_report(
                 "severity": "high" if tail_ratio >= 4.5 else "medium",
                 "observed_behaviour": "Worst-case (P99) latency diverged sharply from median (P50) response time.",
                 "evidence": f"P99 ({p99:.1f}ms) is {tail_ratio:.1f}x higher than P50 ({p50:.1f}ms).",
-                "possible_explanation": "Request queuing behind slow workers, garbage collection pauses, or lock contention on shared resources.",
-                "recommendation": "Profile slow percentile traces, async event-loop blocking calls, and DB lock waits.",
+                "possible_explanation": (
+                    "Hypothesis: Request queuing, variable upstream latency, or runtime pauses on slow percentile paths. "
+                    "Client-side timing alone cannot isolate whether queuing occurred in network, app workers, or DB."
+                ),
+                "recommendation": "Profile slow percentile traces in APM and compare P99 timestamps against server queue depth.",
             }
         )
     elif p95 > 500.0:
@@ -220,10 +374,13 @@ def generate_diagnostic_report(
                 "title": "Elevated P95 Response Latency",
                 "classification": "confirmed_symptom",
                 "severity": "medium",
-                "observed_behaviour": "95th percentile response time exceeded 500ms threshold.",
+                "observed_behaviour": "95th percentile response time exceeded 500ms.",
                 "evidence": f"P95 latency reached {p95:.1f}ms (average {avg_lat:.1f}ms).",
-                "possible_explanation": "Uncached expensive computation, slow database queries, or cold upstream connections.",
-                "recommendation": "Add response caching, optimize slow database queries, or scale horizontally.",
+                "possible_explanation": (
+                    "Hypothesis: High server processing time, uncached queries, or cross-region network RTT. "
+                    "Insufficient server telemetry to isolate internal vs network latency."
+                ),
+                "recommendation": "Measure server-side handler duration vs client RTT and inspect slow endpoint traces.",
             }
         )
 
@@ -241,14 +398,17 @@ def generate_diagnostic_report(
                     "title": "Progressive Latency Degradation Over Time",
                     "classification": "confirmed_symptom",
                     "severity": "medium",
-                    "observed_behaviour": "Response times climbed steadily across the second half of the test window.",
+                    "observed_behaviour": "Response times climbed across the second half of the test window.",
                     "evidence": (
-                        f"Second-half P95 latency ({second_half_lat:.1f}ms) degraded "
-                        f"by {((second_half_lat / first_half_lat) - 1) * 100:.0f}% compared to the first half ({first_half_lat:.1f}ms)."
+                        f"Second-half P95 latency ({second_half_lat:.1f}ms) increased "
+                        f"by {((second_half_lat / first_half_lat) - 1) * 100:.0f}% vs first half ({first_half_lat:.1f}ms)."
                     ),
-                    "possible_explanation": "Sustained concurrency caused queue buildup, memory/GC pressure, or CPU throttling.",
+                    "possible_explanation": (
+                        "Hypothesis: Sustained concurrency caused progressive resource contention or queue buildup. "
+                        "Server CPU, memory, and pool metrics are required to confirm the bottleneck."
+                    ),
                     "recommendation": (
-                        "Monitor CPU throttling, memory pressure, and connection pool wait times under sustained load."
+                        "Monitor server CPU, memory pressure, and connection pool wait times under sustained load."
                     ),
                 }
             )
@@ -257,15 +417,22 @@ def generate_diagnostic_report(
     if anomalies:
         anomaly_penalty = round(min(15.0, len(anomalies) * 3.0), 1)
         score -= anomaly_penalty
+        first_anom = anomalies[0]
+        score_label = "iforest_score" if first_anom["metric_name"] == "multivariate_state" else "z"
         findings.append(
             {
                 "title": f"{len(anomalies)} Statistical Anomalies Detected",
                 "classification": "statistical_anomaly",
                 "severity": "high" if any(a["severity"] == "critical" for a in anomalies) else "medium",
-                "observed_behaviour": "Telemetry exhibited abrupt statistical outliers relative to the run's rolling baseline.",
-                "evidence": f"First anomaly at t+{anomalies[0]['elapsed_sec']}s ({anomalies[0]['metric_name']}, z/score={anomalies[0]['score']}).",
-                "possible_explanation": "Transient burst contention, background cron/GC spike, or brief downstream hiccup rather than constant saturation.",
-                "recommendation": "Correlate anomaly timestamps with server CPU, memory, and downstream dependency logs.",
+                "observed_behaviour": "Telemetry exhibited statistical outliers relative to the run's median baseline.",
+                "evidence": (
+                    f"First anomaly at t+{first_anom['elapsed_sec']}s "
+                    f"({first_anom['metric_name']}, {score_label}={first_anom['score']})."
+                ),
+                "possible_explanation": (
+                    "Hypothesis: Transient burst contention or brief upstream/network variance rather than steady-state failure."
+                ),
+                "recommendation": "Correlate anomaly timestamps with server resource metrics and upstream dependency logs.",
             }
         )
 
@@ -280,12 +447,15 @@ def generate_diagnostic_report(
                     f"Sustained {avg_rps:.1f} RPS (peak {peak_rps:.1f} RPS) with "
                     f"P50={p50:.1f}ms, P95={p95:.1f}ms, and {error_rate:.2f}% errors."
                 ),
-                "possible_explanation": "Service capacity comfortably exceeded the configured virtual user concurrency.",
-                "recommendation": "System handled configured concurrency cleanly. Consider running a Stress or Spike profile to locate ceiling limits.",
+                "possible_explanation": "Observed concurrency stayed within the target's available capacity.",
+                "recommendation": "Consider running a Stress or Spike profile to locate ceiling limits.",
             }
         )
 
     final_score = max(0, min(100, round(score)))
+    if error_rate >= 95.0:
+        final_score = min(final_score, 10)
+
     if final_score >= 92:
         grade = "A+"
     elif final_score >= 84:
