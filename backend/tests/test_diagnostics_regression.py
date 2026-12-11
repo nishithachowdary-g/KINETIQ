@@ -170,3 +170,91 @@ def test_healthy_200_run_has_no_false_anomalies_and_grade_a_plus():
     assert report["health_score"] == 100
     assert report["grade"] == "A+"
     assert report["findings"][0]["title"] == "Healthy Performance Profile"
+
+
+def test_reported_zero_error_tail_amplification_and_t2_warmup_scenario():
+    # Reproduces the exact reported scenario: 309 reqs, 0 errors, avg RPS 34.33, peak 51,
+    # P50=195.39ms, P95=840.12ms, P99=993.57ms, and correlated spike at t+2s.
+    snapshots = [
+        {"elapsed_sec": 1, "active_vus": 10, "rps": 30.0, "avg_latency_ms": 290.0, "p50_ms": 190.0, "p95_ms": 820.0, "p99_ms": 960.0, "error_rate": 0.0, "request_count": 30, "error_count": 0},
+        {"elapsed_sec": 2, "active_vus": 10, "rps": 25.0, "avg_latency_ms": 1310.5, "p50_ms": 420.0, "p95_ms": 1743.9, "p99_ms": 1950.0, "error_rate": 0.0, "request_count": 25, "error_count": 0},
+        {"elapsed_sec": 3, "active_vus": 10, "rps": 35.0, "avg_latency_ms": 301.2, "p50_ms": 195.0, "p95_ms": 838.7, "p99_ms": 980.0, "error_rate": 0.0, "request_count": 35, "error_count": 0},
+        {"elapsed_sec": 4, "active_vus": 10, "rps": 36.0, "avg_latency_ms": 305.0, "p50_ms": 196.0, "p95_ms": 842.0, "p99_ms": 990.0, "error_rate": 0.0, "request_count": 36, "error_count": 0},
+        {"elapsed_sec": 5, "active_vus": 10, "rps": 34.0, "avg_latency_ms": 298.0, "p50_ms": 194.0, "p95_ms": 835.0, "p99_ms": 985.0, "error_rate": 0.0, "request_count": 34, "error_count": 0},
+        {"elapsed_sec": 6, "active_vus": 10, "rps": 37.0, "avg_latency_ms": 310.0, "p50_ms": 198.0, "p95_ms": 845.0, "p99_ms": 995.0, "error_rate": 0.0, "request_count": 37, "error_count": 0},
+        {"elapsed_sec": 7, "active_vus": 10, "rps": 51.0, "avg_latency_ms": 295.0, "p50_ms": 192.0, "p95_ms": 830.0, "p99_ms": 975.0, "error_rate": 0.0, "request_count": 51, "error_count": 0},
+        {"elapsed_sec": 8, "active_vus": 10, "rps": 33.0, "avg_latency_ms": 302.0, "p50_ms": 195.0, "p95_ms": 840.0, "p99_ms": 992.0, "error_rate": 0.0, "request_count": 33, "error_count": 0},
+        {"elapsed_sec": 9, "active_vus": 10, "rps": 28.0, "avg_latency_ms": 300.0, "p50_ms": 195.0, "p95_ms": 838.0, "p99_ms": 990.0, "error_rate": 0.0, "request_count": 28, "error_count": 0},
+    ]
+
+    anomalies = detect_anomalies(snapshots)
+    # Correlated avg_latency_ms and p95_ms at t+2s must be grouped into 1 anomaly, not double-counted
+    t2_anomalies = [a for a in anomalies if a["elapsed_sec"] == 2]
+    assert len(t2_anomalies) == 1
+    assert t2_anomalies[0]["severity"] in ("high", "critical")
+    assert "correlated" in t2_anomalies[0]["description"]
+    assert "early-test warm-up" in t2_anomalies[0]["description"]
+
+    report = generate_diagnostic_report(
+        {
+            "total_requests": 309,
+            "failed_requests": 0,
+            "avg_rps": 34.33,
+            "peak_rps": 51.0,
+            "avg_latency_ms": 360.0,
+            "p50_latency_ms": 195.39,
+            "p95_latency_ms": 840.12,
+            "p99_latency_ms": 993.57,
+            "error_rate": 0.0,
+            "status_distribution": {"200": 309},
+        },
+        snapshots,
+        anomalies,
+    )
+
+    assert report["grade"] == "B"
+    assert 72 <= report["health_score"] <= 82
+    assert report["tail_amplification_ratio"] == 5.09
+    tail_finding = next(f for f in report["findings"] if "Tail Latency" in f["title"])
+    assert tail_finding["severity"] == "high"
+    assert "840.1ms" in tail_finding["evidence"]
+    assert tail_finding["possible_explanation"].startswith("Hypothesis:")
+
+
+def test_degraded_progressive_latency_and_multi_spike_scenarios():
+    # Progressive degradation: second half P95 > 2x first half
+    degraded_snaps = [
+        {"elapsed_sec": 1, "active_vus": 20, "rps": 40.0, "avg_latency_ms": 50.0, "p50_ms": 45.0, "p95_ms": 90.0, "p99_ms": 110.0, "error_rate": 0.0, "request_count": 40, "error_count": 0},
+        {"elapsed_sec": 2, "active_vus": 20, "rps": 38.0, "avg_latency_ms": 55.0, "p50_ms": 48.0, "p95_ms": 95.0, "p99_ms": 120.0, "error_rate": 0.0, "request_count": 38, "error_count": 0},
+        {"elapsed_sec": 3, "active_vus": 20, "rps": 35.0, "avg_latency_ms": 60.0, "p50_ms": 52.0, "p95_ms": 100.0, "p99_ms": 130.0, "error_rate": 0.0, "request_count": 35, "error_count": 0},
+        {"elapsed_sec": 4, "active_vus": 20, "rps": 25.0, "avg_latency_ms": 150.0, "p50_ms": 130.0, "p95_ms": 260.0, "p99_ms": 340.0, "error_rate": 0.0, "request_count": 25, "error_count": 0},
+        {"elapsed_sec": 5, "active_vus": 20, "rps": 22.0, "avg_latency_ms": 180.0, "p50_ms": 150.0, "p95_ms": 310.0, "p99_ms": 400.0, "error_rate": 0.0, "request_count": 22, "error_count": 0},
+        {"elapsed_sec": 6, "active_vus": 20, "rps": 20.0, "avg_latency_ms": 200.0, "p50_ms": 170.0, "p95_ms": 350.0, "p99_ms": 450.0, "error_rate": 0.0, "request_count": 20, "error_count": 0},
+    ]
+    deg_report = generate_diagnostic_report(
+        {
+            "total_requests": 180,
+            "failed_requests": 0,
+            "avg_rps": 30.0,
+            "peak_rps": 40.0,
+            "avg_latency_ms": 115.0,
+            "p50_latency_ms": 90.0,
+            "p95_latency_ms": 310.0,
+            "p99_latency_ms": 400.0,
+            "error_rate": 0.0,
+            "status_distribution": {"200": 180},
+        },
+        degraded_snaps,
+        [],
+    )
+    assert any("Progressive Latency Degradation" in f["title"] for f in deg_report["findings"])
+
+    # Genuine spikes at two distinct timestamps (t+3s and t+7s)
+    spike_snaps = _steady_snapshots(count=8, error_rate=0.0)
+    spike_snaps[2]["p95_ms"] = 650.0
+    spike_snaps[2]["avg_latency_ms"] = 420.0
+    spike_snaps[6]["p95_ms"] = 720.0
+    spike_snaps[6]["avg_latency_ms"] = 460.0
+    spike_anoms = detect_anomalies(spike_snaps)
+    spike_times = {a["elapsed_sec"] for a in spike_anoms}
+    assert 3 in spike_times and 7 in spike_times

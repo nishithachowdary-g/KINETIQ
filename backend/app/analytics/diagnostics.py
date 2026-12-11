@@ -21,14 +21,16 @@ def detect_anomalies(snapshots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         ("error_rate", "Error Rate Surge", "%"),
     ]
 
+    raw_univariate: List[Dict[str, Any]] = []
     for col, label, unit in monitored_metrics:
         if col not in df.columns:
             continue
         series = df[col].astype(float)
         median = float(series.median())
         mad = float(np.median(np.abs(series - median)))
-        std = float(series.std(ddof=0))
-        scale = max(1.4826 * mad, std, 1e-6)
+        # Use robust MAD (not std) so multiple genuine spikes do not mask each other;
+        # floor at 10% of median (or 1.0) to avoid false positives on near-constant series.
+        scale = max(1.4826 * mad, abs(median) * 0.1, 1.0)
 
         for _, row in df.iterrows():
             val = float(row[col])
@@ -46,25 +48,89 @@ def detect_anomalies(snapshots: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
                     continue
                 seen_keys.add(key)
 
-                severity = (
-                    "critical"
-                    if z_score >= 4.0 or (col == "error_rate" and val >= 20.0)
-                    else ("high" if z_score >= 3.0 else "medium")
-                )
-                anomalies.append(
+                # Severity requires both statistical significance AND meaningful magnitude deviation
+                if col == "error_rate":
+                    delta_err = abs(val - median)
+                    severity = (
+                        "critical"
+                        if (z_score >= 4.0 and delta_err >= 30.0) or val >= 50.0
+                        else ("high" if z_score >= 3.0 and delta_err >= 15.0 else "medium")
+                    )
+                else:
+                    abs_delta = val - median
+                    ratio = val / max(median, 1.0)
+                    severity = (
+                        "critical"
+                        if z_score >= 4.0 and ratio >= 3.0 and abs_delta >= 250.0
+                        else ("high" if z_score >= 3.0 and ratio >= 2.0 and abs_delta >= 100.0 else "medium")
+                    )
+
+                raw_univariate.append(
                     {
                         "elapsed_sec": elapsed,
                         "metric_name": col,
+                        "label": label,
+                        "unit": unit,
                         "severity": severity,
                         "score": round(float(z_score), 2),
                         "observed_value": round(val, 2),
                         "baseline_value": round(median, 2),
-                        "description": (
-                            f"{label} at t+{elapsed}s: observed {val:.1f}{unit} "
-                            f"vs baseline {median:.1f}{unit} (z={z_score:.2f})."
-                        ),
                     }
                 )
+
+    # Group correlated latency anomalies occurring at the same timestamp so one spike is not double-counted
+    severity_rank = {"low": 0, "medium": 1, "high": 2, "critical": 3}
+    by_elapsed: Dict[int, List[Dict[str, Any]]] = {}
+    for item in raw_univariate:
+        by_elapsed.setdefault(item["elapsed_sec"], []).append(item)
+
+    for elapsed, items in sorted(by_elapsed.items()):
+        latency_items = [x for x in items if x["metric_name"] in ("p95_ms", "avg_latency_ms")]
+        error_items = [x for x in items if x["metric_name"] == "error_rate"]
+        warmup_note = " (early-test warm-up window; may reflect initial TLS/connection setup)" if elapsed <= 2 else ""
+
+        if latency_items:
+            primary = max(latency_items, key=lambda x: (severity_rank[x["severity"]], x["score"]))
+            correlated = [x for x in latency_items if x is not primary]
+            corr_suffix = ""
+            if correlated:
+                corr_parts = ", ".join(
+                    f"{c['metric_name']}={c['observed_value']:.1f}{c['unit']} vs {c['baseline_value']:.1f}{c['unit']} (z={c['score']:.2f})"
+                    for c in correlated
+                )
+                corr_suffix = f"; correlated: {corr_parts}"
+
+            anomalies.append(
+                {
+                    "elapsed_sec": elapsed,
+                    "metric_name": primary["metric_name"],
+                    "severity": primary["severity"],
+                    "score": primary["score"],
+                    "observed_value": primary["observed_value"],
+                    "baseline_value": primary["baseline_value"],
+                    "description": (
+                        f"{primary['label']} at t+{elapsed}s: observed {primary['observed_value']:.1f}{primary['unit']} "
+                        f"vs baseline {primary['baseline_value']:.1f}{primary['unit']} (z={primary['score']:.2f})"
+                        f"{corr_suffix}{warmup_note}."
+                    ),
+                }
+            )
+
+        for err in error_items:
+            anomalies.append(
+                {
+                    "elapsed_sec": elapsed,
+                    "metric_name": err["metric_name"],
+                    "severity": err["severity"],
+                    "score": err["score"],
+                    "observed_value": err["observed_value"],
+                    "baseline_value": err["baseline_value"],
+                    "description": (
+                        f"{err['label']} at t+{elapsed}s: observed {err['observed_value']:.1f}{err['unit']} "
+                        f"vs baseline {err['baseline_value']:.1f}{err['unit']} (z={err['score']:.2f}){warmup_note}."
+                    ),
+                }
+            )
 
     # 2. Multivariate IsolationForest detection when enough samples exist
     if len(df) >= 6:
@@ -347,18 +413,19 @@ def generate_diagnostic_report(
         score -= error_penalty
         findings.extend(_build_http_status_findings(status_dist, total_requests, error_rate))
 
-    # 2. Tail Latency Amplification
+    # 2. Tail Latency Amplification & High P95 Penalty
     tail_ratio = (p99 / p50) if p50 > 1.0 else 1.0
     if tail_ratio >= 3.0 and p99 > 80.0:
-        tail_penalty = round(min(20.0, (tail_ratio - 2.0) * 4.5), 1)
+        p95_surcharge = 6.0 if p95 > 500.0 else 0.0
+        tail_penalty = round(min(25.0, (tail_ratio - 2.0) * 4.5 + p95_surcharge), 1)
         score -= tail_penalty
         findings.append(
             {
                 "title": "Severe Tail Latency Amplification",
                 "classification": "confirmed_symptom",
-                "severity": "high" if tail_ratio >= 4.5 else "medium",
+                "severity": "high" if tail_ratio >= 4.5 or p95 > 800.0 else "medium",
                 "observed_behaviour": "Worst-case (P99) latency diverged sharply from median (P50) response time.",
-                "evidence": f"P99 ({p99:.1f}ms) is {tail_ratio:.1f}x higher than P50 ({p50:.1f}ms).",
+                "evidence": f"P99 ({p99:.1f}ms) is {tail_ratio:.1f}x higher than P50 ({p50:.1f}ms); P95={p95:.1f}ms.",
                 "possible_explanation": (
                     "Hypothesis: Request queuing, variable upstream latency, or runtime pauses on slow percentile paths. "
                     "Client-side timing alone cannot isolate whether queuing occurred in network, app workers, or DB."
@@ -419,18 +486,29 @@ def generate_diagnostic_report(
         score -= anomaly_penalty
         first_anom = anomalies[0]
         score_label = "iforest_score" if first_anom["metric_name"] == "multivariate_state" else "z"
+        early_only = all(a["elapsed_sec"] <= 2 for a in anomalies)
+        early_context = (
+            " All detected outliers occurred during the early warm-up window (t<=2s)."
+            if early_only
+            else ""
+        )
         findings.append(
             {
-                "title": f"{len(anomalies)} Statistical Anomalies Detected",
+                "title": f"{len(anomalies)} Statistical {'Anomaly' if len(anomalies) == 1 else 'Anomalies'} Detected",
                 "classification": "statistical_anomaly",
                 "severity": "high" if any(a["severity"] == "critical" for a in anomalies) else "medium",
-                "observed_behaviour": "Telemetry exhibited statistical outliers relative to the run's median baseline.",
+                "observed_behaviour": (
+                    "Telemetry exhibited statistical outliers relative to the run's median baseline."
+                    + early_context
+                ),
                 "evidence": (
                     f"First anomaly at t+{first_anom['elapsed_sec']}s "
                     f"({first_anom['metric_name']}, {score_label}={first_anom['score']})."
                 ),
                 "possible_explanation": (
-                    "Hypothesis: Transient burst contention or brief upstream/network variance rather than steady-state failure."
+                    "Hypothesis: Initial TLS/connection warm-up or transient burst contention rather than steady-state failure."
+                    if early_only
+                    else "Hypothesis: Transient burst contention or brief upstream/network variance rather than steady-state failure."
                 ),
                 "recommendation": "Correlate anomaly timestamps with server resource metrics and upstream dependency logs.",
             }
