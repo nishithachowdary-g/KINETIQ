@@ -53,14 +53,42 @@ describe("HistoryComparisonView", () => {
   });
 
   it("renders empty state when there are no runs", () => {
-    render(<HistoryComparisonView runs={[]} onSelectRun={vi.fn()} onRefresh={vi.fn()} />);
+    render(<HistoryComparisonView runs={[]} onRefresh={vi.fn()} />);
     expect(screen.getByText(/No historical test runs recorded yet/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Compare Selected \(0\)/i })).toBeDisabled();
   });
 
-  it("allows selecting runs, comparing them, inspecting, and deleting", async () => {
-    const onSelectRun = vi.fn();
+  it("allows selecting runs, comparing them, inspecting details with back navigation, and deleting", async () => {
     const onRefresh = vi.fn();
+
+    vi.spyOn(api, "getTest").mockResolvedValue({
+      ...sampleRuns[0],
+      headers_redacted: { Authorization: "***REDACTED***" },
+      min_latency_ms: 12.0,
+      max_latency_ms: 130.0,
+      status_distribution: { "200": 500 },
+      snapshots: [],
+      anomalies: [],
+      diagnostic_report: {
+        health_score: 96,
+        grade: "A+",
+        tail_amplification_ratio: 3.14,
+        anomaly_count: 0,
+        summary: "Executed 500 requests at 33.3 avg RPS with 0.00% error rate.",
+        findings: [
+          {
+            title: "Healthy Performance Profile",
+            classification: "confirmed_symptom",
+            severity: "low",
+            observed_behaviour: "Endpoint maintained stable latency.",
+            evidence: "0.00% errors.",
+            possible_explanation: "Capacity exceeded load.",
+            recommendation: "Run stress test next.",
+          },
+        ],
+      },
+    });
+    const downloadSpy = vi.spyOn(api, "downloadReport").mockResolvedValue(undefined);
 
     vi.spyOn(api, "compareTests").mockResolvedValue({
       baseline_id: 1,
@@ -126,7 +154,7 @@ describe("HistoryComparisonView", () => {
     });
     const deleteSpy = vi.spyOn(api, "deleteTest").mockResolvedValue(undefined);
 
-    render(<HistoryComparisonView runs={sampleRuns} onSelectRun={onSelectRun} onRefresh={onRefresh} />);
+    render(<HistoryComparisonView runs={sampleRuns} onRefresh={onRefresh} />);
 
     fireEvent.click(screen.getByLabelText("Select run Baseline Run for comparison"));
     fireEvent.click(screen.getByLabelText("Select run Spike Run for comparison"));
@@ -142,8 +170,26 @@ describe("HistoryComparisonView", () => {
       expect(screen.getByText(/Observed Regressions & Reliability/i)).toBeInTheDocument();
     });
 
+    // Click eye icon -> opens dedicated historical test details view (not launch screen)
     fireEvent.click(screen.getAllByTitle("Inspect Run")[0]);
-    expect(onSelectRun).toHaveBeenCalledWith(1);
+    await waitFor(() => {
+      expect(screen.getByText("Run #1 — Baseline Run")).toBeInTheDocument();
+      expect(screen.getByText("Authorization: ***REDACTED***")).toBeInTheDocument();
+      expect(screen.getByText("200: 500")).toBeInTheDocument();
+      expect(screen.getByText("Healthy Performance Profile")).toBeInTheDocument();
+    });
+
+    // Export reports directly from historical detail view without rerunning
+    fireEvent.click(screen.getByRole("button", { name: /JSON/i }));
+    fireEvent.click(screen.getByRole("button", { name: /CSV Telemetry/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Markdown/i }));
+    expect(downloadSpy).toHaveBeenCalledWith(1, "json");
+    expect(downloadSpy).toHaveBeenCalledWith(1, "csv");
+    expect(downloadSpy).toHaveBeenCalledWith(1, "markdown");
+
+    // Back navigation returns to History & Compare
+    fireEvent.click(screen.getByRole("button", { name: /Back to History & Compare/i }));
+    expect(screen.getByText("Historical Test Runs & Performance Comparison")).toBeInTheDocument();
 
     fireEvent.click(screen.getAllByTitle("Delete Run")[0]);
     await waitFor(() => {

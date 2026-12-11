@@ -90,9 +90,14 @@ test.describe.serial("KINETIQ End-to-End Flow", () => {
     ]);
     expect(csvDownload.suggestedFilename()).toMatch(/kinetiq-report-\d+\.csv$/);
 
-    // Navigate to History & Compare and verify historical retrieval
+    // Navigate to History & Compare and verify historical retrieval + eye-icon details view
     await page.getByRole("button", { name: "History & Compare" }).click();
     await expect(page.getByText("E2E Mixed Load Run")).toBeVisible({ timeout: 10_000 });
+    await page.getByTitle("Inspect Run").first().click();
+    await expect(page.getByText("Test Configuration")).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByText("Execution & Stored Metrics")).toBeVisible();
+    await page.getByRole("button", { name: /Back to History & Compare/i }).click();
+    await expect(page.getByText("Historical Test Runs & Performance Comparison")).toBeVisible();
   });
 
   test("7. Cooperative cancellation via Stop button", async ({ page }) => {

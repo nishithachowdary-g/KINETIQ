@@ -265,40 +265,6 @@ export function App() {
     }
   };
 
-  const handleInspectRun = async (id: number) => {
-    try {
-      const detail = await api.getTest(id);
-      setActiveRun(detail);
-      setSnapshots(detail.snapshots);
-      setTelemetry({
-        isRunning: detail.status === "running",
-        status: detail.status,
-        rps: detail.avg_rps,
-        activeVus: detail.virtual_users,
-        p50Ms: detail.p50_latency_ms,
-        p95Ms: detail.p95_latency_ms,
-        p99Ms: detail.p99_latency_ms,
-        avgLatencyMs: detail.avg_latency_ms,
-        errorRate: detail.error_rate,
-        totalRequests: detail.total_requests,
-        failedRequests: detail.failed_requests,
-        topology: {
-          edge_latency_ms: detail.p50_latency_ms * 0.25,
-          api_latency_ms: detail.p50_latency_ms * 0.55,
-          upstream_latency_ms: detail.p50_latency_ms * 0.2,
-          throughput_rps: detail.avg_rps,
-          health: detail.error_rate > 15 ? "critical" : detail.error_rate > 3 ? "degraded" : "healthy",
-        },
-      });
-      if (detail.status === "running") {
-        connectTelemetrySocket(detail.id);
-      }
-      setActiveTab("command");
-    } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : "Failed to load test run.");
-    }
-  };
-
   const handleLogout = () => {
     if (wsRef.current) wsRef.current.close();
     setStoredToken(null);
@@ -642,7 +608,6 @@ export function App() {
             >
               <HistoryComparisonView
                 runs={historyRuns}
-                onSelectRun={handleInspectRun}
                 onRefresh={loadWorkspaceData}
               />
             </motion.div>

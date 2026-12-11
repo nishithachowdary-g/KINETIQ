@@ -11,11 +11,11 @@ import {
   YAxis,
 } from "recharts";
 import { api } from "../lib/api";
-import type { ComparisonResponse, TestRunSummary } from "../types/kinetiq";
+import { HistoricalRunDetailView } from "./HistoricalRunDetailView";
+import type { ComparisonResponse, TestRunDetail, TestRunSummary } from "../types/kinetiq";
 
 interface HistoryComparisonViewProps {
   runs: TestRunSummary[];
-  onSelectRun: (id: number) => void;
   onRefresh: () => void;
 }
 
@@ -33,13 +33,31 @@ function formatPctDelta(pct: number | null): string {
 
 export const HistoryComparisonView: React.FC<HistoryComparisonViewProps> = ({
   runs,
-  onSelectRun,
   onRefresh,
 }) => {
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [comparison, setComparison] = useState<ComparisonResponse | null>(null);
   const [comparing, setComparing] = useState(false);
+  const [inspectedRun, setInspectedRun] = useState<TestRunDetail | null>(null);
+  const [inspecting, setInspecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const handleInspect = async (id: number) => {
+    setInspecting(true);
+    setError(null);
+    try {
+      const detail = await api.getTest(id);
+      setInspectedRun(detail);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to load test details");
+    } finally {
+      setInspecting(false);
+    }
+  };
+
+  if (inspectedRun) {
+    return <HistoricalRunDetailView run={inspectedRun} onBack={() => setInspectedRun(null)} />;
+  }
 
   const toggleSelect = (id: number) => {
     setSelectedIds((prev) =>
@@ -374,9 +392,10 @@ export const HistoryComparisonView: React.FC<HistoryComparisonViewProps> = ({
                     <div className="inline-flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => onSelectRun(run.id)}
+                        disabled={inspecting}
+                        onClick={() => handleInspect(run.id)}
                         title="Inspect Run"
-                        className="p-1.5 rounded-lg bg-charcoal-800 hover:bg-violet-600/30 text-slate-300 hover:text-white transition"
+                        className="p-1.5 rounded-lg bg-charcoal-800 hover:bg-violet-600/30 text-slate-300 hover:text-white disabled:opacity-40 transition"
                       >
                         <Eye className="h-3.5 w-3.5" />
                       </button>
